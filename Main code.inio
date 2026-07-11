@@ -1,0 +1,307 @@
+
+
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SH110X.h>
+#include <DHT.h>
+#include <ESP32Servo.h>
+
+// ─── PIN DEFINITIONS ────────────────────────────────────────
+#define PH_PIN          34
+#define TDS_PIN         35
+#define DHT_PIN         4
+#define WATER_LEVEL_PIN 27
+#define SERVO_PIN       13
+#define RELAY_PIN       14
+#define BUZZER_PIN      25
+
+// ─── OLED ───────────────────────────────────────────────────
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT 64
+#define OLED_ADDR     0x3C   // change to 0x3D if blank
+Adafruit_SH1106G display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// ─── DHT ────────────────────────────────────────────────────
+#define DHT_TYPE DHT11
+DHT dht(DHT_PIN, DHT_TYPE);
+
+// ─── SERVO ──────────────────────────────────────────────────
+Servo feederServo;
+#define SERVO_CLOSED_ANGLE  0
+#define SERVO_OPEN_ANGLE    90
+#define SERVO_OPEN_MS       800
+
+// ─── FEEDING SCHEDULE ───────────────────────────────────────
+#define FEED_INTERVAL_MS  (8UL * 60UL * 60UL * 1000UL)  // 8 hours
+unsigned long lastFeedTime = 0;
+
+// ─── THRESHOLDS ─────────────────────────────────────────────
+#define PH_MIN     6.5
+#define PH_MAX     8.5
+#define TDS_MAX    500    // ppm
+#define TEMP_MAX   35.0   // °C
+
+// ─── PUMP CYCLE ─────────────────────────────────────────────
+#define PUMP_ON_MS   (15UL * 60UL * 1000UL)   // 15 min ON
+#define PUMP_OFF_MS  (45UL * 60UL * 1000UL)   // 45 min OFF
+unsigned long lastPumpToggle = 0;
+bool pumpRunning = false;
+
+// ─── SAMPLING ───────────────────────────────────────────────
+#define ADC_SAMPLES      20
+#define SENSOR_INTERVAL  2000
+
+// ─── pH CALIBRATION ─────────────────────────────────────────
+// Update these after calibrating with pH4 and pH7 buffers
+#define PH_SLOPE      -5.70
+#define PH_INTERCEPT   21.34
+
+// ─── ADC REF ────────────────────────────────────────────────
+#define VREF            3.3
+#define ADC_RESOLUTION  4095.0
+
+// ─── GLOBALS ────────────────────────────────────────────────
+float gPH       = 0.0;
+float gTDS      = 0.0;
+float gTemp     = 0.0;
+float gHumidity = 0.0;
+bool  gWaterOK  = true;
+bool  alertActive     = false;
+unsigned long lastBuzzToggle = 0;
+bool buzzState = false;
+
+
+// ════════════════════════════════════════════════════════════
+//  MEDIAN ADC READ
+// ════════════════════════════════════════════════════════════
+int readADCMedian(int pin) {
+  int samples[ADC_SAMPLES];
+  for (int i = 0; i < ADC_SAMPLES; i++) {
+    samples[i] = analogRead(pin);
+    delay(2);
+  }
+  for (int i = 1; i < ADC_SAMPLES; i++) {
+    int key = samples[i], j = i - 1;
+    while (j >= 0 && samples[j] > key) {
+      samples[j + 1] = samples[j]; j--;
+    }
+    samples[j + 1] = key;
+  }
+  return samples[ADC_SAMPLES / 2];
+}
+
+// ════════════════════════════════════════════════════════════
+//  pH READ
+// ════════════════════════════════════════════════════════════
+float readPH() {
+  int raw = readADCMedian(PH_PIN);
+  float voltage = raw * (VREF / ADC_RESOLUTION);
+  float ph = PH_SLOPE * voltage + PH_INTERCEPT;
+  return constrain(ph, 0.0, 14.0);
+}
+
+// ════════════════════════════════════════════════════════════
+//  TDS READ (temp compensated)
+// ════════════════════════════════════════════════════════════
+float readTDS(float tempC) {
+  int raw = readADCMedian(TDS_PIN);
+  float voltage = raw * (VREF / ADC_RESOLUTION);
+  float tempCoeff = 1.0 + 0.02 * (tempC - 25.0);
+  float compVoltage = voltage / tempCoeff;
+  float tds = (133.42 * pow(compVoltage, 3)
+             - 255.86 * pow(compVoltage, 2)
+             + 857.39 * compVoltage) * 0.5;
+  return max(tds, 0.0f);
+}
+
+// ════════════════════════════════════════════════════════════
+//  WATER LEVEL
+// ════════════════════════════════════════════════════════════
+bool readWaterLevel() {
+  return digitalRead(WATER_LEVEL_PIN) == HIGH;
+}
+
+// ════════════════════════════════════════════════════════════
+//  PUMP
+// ════════════════════════════════════════════════════════════
+void setPump(bool on) {
+  digitalWrite(RELAY_PIN, on ? LOW : HIGH); // active LOW relay
+  pumpRunning = on;
+}
+
+void handlePump() {
+  if (!gWaterOK) { setPump(false); return; }
+
+  if (gTDS > TDS_MAX && !pumpRunning) {
+    setPump(true);
+    lastPumpToggle = millis();
+    return;
+  }
+  unsigned long elapsed = millis() - lastPumpToggle;
+  if (pumpRunning && elapsed >= PUMP_ON_MS) {
+    setPump(false); lastPumpToggle = millis();
+  } else if (!pumpRunning && elapsed >= PUMP_OFF_MS) {
+    setPump(true);  lastPumpToggle = millis();
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  FEEDING
+// ════════════════════════════════════════════════════════════
+void handleFeeding() {
+  unsigned long now = millis();
+  bool firstFeed    = (lastFeedTime == 0 && now > 10000);
+  bool intervalFeed = (lastFeedTime > 0 &&
+                      (now - lastFeedTime) >= FEED_INTERVAL_MS);
+
+  if (firstFeed || intervalFeed) {
+    lastFeedTime = now;
+    feederServo.write(SERVO_OPEN_ANGLE);
+    delay(SERVO_OPEN_MS);
+    feederServo.write(SERVO_CLOSED_ANGLE);
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  BUZZER (non-blocking)
+// ════════════════════════════════════════════════════════════
+void handleBuzzer() {
+  if (!alertActive) {
+    digitalWrite(BUZZER_PIN, LOW);
+    buzzState = false;
+    return;
+  }
+  unsigned long now = millis();
+  unsigned long interval = buzzState ? 200 : 500;
+  if (now - lastBuzzToggle >= interval) {
+    buzzState = !buzzState;
+    digitalWrite(BUZZER_PIN, buzzState ? HIGH : LOW);
+    lastBuzzToggle = now;
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  OLED — all values on one screen
+// ════════════════════════════════════════════════════════════
+void updateDisplay() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SH110X_WHITE);
+
+  // Header
+  display.setCursor(0, 0);
+  display.println(F("  FISH TANK MONITOR"));
+  display.drawLine(0, 9, 127, 9, SH110X_WHITE);
+
+  // pH
+  display.setCursor(0, 13);
+  display.print(F("pH  : "));
+  display.print(gPH, 2);
+  if (gPH < PH_MIN || gPH > PH_MAX) display.print(F(" <!>"));
+
+  // TDS
+  display.setCursor(0, 25);
+  display.print(F("TDS : "));
+  display.print((int)gTDS);
+  display.print(F(" ppm"));
+  if (gTDS > TDS_MAX) display.print(F(" <!>"));
+
+  // Temp & Humidity
+  display.setCursor(0, 37);
+  display.print(F("Tmp : "));
+  display.print(gTemp, 1);
+  display.print(F("C H:"));
+  display.print((int)gHumidity);
+  display.print(F("%"));
+
+  // Water level + pump
+  display.setCursor(0, 49);
+  display.print(F("H2O : "));
+  display.print(gWaterOK ? F("OK") : F("LOW <!>"));
+  display.setCursor(80, 49);
+  display.print(F("P:"));
+  display.print(pumpRunning ? F("ON") : F("OFF"));
+
+  display.display();
+}
+
+// ════════════════════════════════════════════════════════════
+//  SETUP
+// ════════════════════════════════════════════════════════════
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(WATER_LEVEL_PIN, INPUT_PULLUP);
+  pinMode(RELAY_PIN,  OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN,  HIGH);  // pump OFF on boot
+  digitalWrite(BUZZER_PIN, LOW);   // buzzer silent on boot
+
+  feederServo.attach(SERVO_PIN);
+  feederServo.write(SERVO_CLOSED_ANGLE);
+
+  dht.begin();
+
+  Wire.begin(21, 22);
+  if (!display.begin(OLED_ADDR, true)) {
+    Serial.println(F("OLED not found! Try 0x3D"));
+    while (true) delay(1000);
+  }
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SH110X_WHITE);
+  display.setCursor(20, 25);
+  display.println(F("Fish Tank System"));
+  display.setCursor(30, 40);
+  display.println(F("Initializing..."));
+  display.display();
+  delay(2000);
+
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  setPump(false);
+  lastPumpToggle = millis();
+
+  Serial.println(F("Fish Tank System Ready"));
+}
+
+// ════════════════════════════════════════════════════════════
+//  LOOP
+// ════════════════════════════════════════════════════════════
+unsigned long lastSensorRead = 0;
+
+void loop() {
+  unsigned long now = millis();
+
+  if (now - lastSensorRead >= SENSOR_INTERVAL) {
+    lastSensorRead = now;
+
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    if (!isnan(t)) gTemp     = t;
+    if (!isnan(h)) gHumidity = h;
+
+    gPH     = readPH();
+    gTDS    = readTDS(gTemp);
+    gWaterOK = readWaterLevel();
+
+    alertActive = (!gWaterOK)      ||
+                  (gPH < PH_MIN)   ||
+                  (gPH > PH_MAX)   ||
+                  (gTDS > TDS_MAX) ||
+                  (gTemp > TEMP_MAX);
+
+    Serial.printf("pH=%.2f  TDS=%.0fppm  Temp=%.1fC"
+                  "  Hum=%.0f%%  Water=%s  Pump=%s\n",
+      gPH, gTDS, gTemp, gHumidity,
+      gWaterOK ? "OK" : "LOW",
+      pumpRunning ? "ON" : "OFF");
+
+    updateDisplay();
+  }
+
+  handlePump();
+  handleFeeding();
+  handleBuzzer();
+}
